@@ -1,0 +1,13 @@
+*.csv
+*.pkl
+*.pt
+*.pth
+*.model
+*.bin
+*.parquet
+*.feather
+*.npy
+*.npz
+__pycache__/
+.ipynb_checkpoints/
+analysis/outputs/
