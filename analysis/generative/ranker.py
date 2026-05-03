@@ -201,14 +201,15 @@ def _meta_frame(
     article_ctx: dict[int, dict[str, float]],
     user_ctx: dict[int, dict[str, float]],
     user_last_code: dict[int, tuple[int, ...] | None],
+    code_len: int,
 ) -> tuple[pd.DataFrame, np.ndarray]:
-    sid_codes = np.zeros((len(df), 4), dtype=np.int64)
+    sid_codes = np.zeros((len(df), code_len), dtype=np.int64)
     rows = []
     for idx, row in enumerate(df[["user_id", "click_article_id"]].itertuples(index=False)):
         user_id = int(row.user_id)
         aid = int(row.click_article_id)
         code = article_to_code.get(aid, tuple())
-        for pos, value in enumerate(code[:4]):
+        for pos, value in enumerate(code[:code_len]):
             sid_codes[idx, pos] = int(value)
         actx = article_ctx.get(aid, {})
         uctx = user_ctx.get(user_id, {})
@@ -239,6 +240,7 @@ def _prepare_arrays(
     article_ctx: dict[int, dict[str, float]],
     user_ctx: dict[int, dict[str, float]],
     user_last_code: dict[int, tuple[int, ...] | None],
+    code_len: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     emb_dim = article_vectors.shape[1]
     user_vecs = np.zeros((len(df), emb_dim), dtype=np.float32)
@@ -250,7 +252,7 @@ def _prepare_arrays(
         cand_vecs[start : start + len(sub)] = article_vectors[cand_idx]
     recall = df[RECALL_FEATURE_COLS].replace([np.inf, -np.inf], 0).fillna(0).astype(np.float32)
     recall_feats = ((recall - recall_mean) / recall_std.replace(0, 1.0)).fillna(0).to_numpy(np.float32)
-    meta, sid_codes = _meta_frame(df, article_to_code, article_ctx, user_ctx, user_last_code)
+    meta, sid_codes = _meta_frame(df, article_to_code, article_ctx, user_ctx, user_last_code, code_len)
     meta_feats = ((meta - meta_mean) / meta_std.replace(0, 1.0)).fillna(0).to_numpy(np.float32)
     return user_vecs, cand_vecs, recall_feats, meta_feats, sid_codes
 
@@ -287,6 +289,7 @@ def _predict_in_chunks(
     article_ctx: dict[int, dict[str, float]],
     user_ctx: dict[int, dict[str, float]],
     user_last_code: dict[int, tuple[int, ...] | None],
+    code_len: int,
     device: torch.device,
     chunk_size: int = 300000,
 ) -> pd.DataFrame:
@@ -294,7 +297,7 @@ def _predict_in_chunks(
     model.eval()
     for start in range(0, len(candidates), chunk_size):
         sub = candidates.iloc[start : start + chunk_size].copy()
-        arrays = _prepare_arrays(sub, user_vec_map, article_vectors, article_id_to_index, recall_mean, recall_std, meta_mean, meta_std, article_to_code, article_ctx, user_ctx, user_last_code)
+        arrays = _prepare_arrays(sub, user_vec_map, article_vectors, article_id_to_index, recall_mean, recall_std, meta_mean, meta_std, article_to_code, article_ctx, user_ctx, user_last_code, code_len)
         user_vecs, cand_vecs, recall_feats, meta_feats, sid_codes = arrays
         preds = []
         with torch.no_grad():
@@ -335,6 +338,8 @@ def run_recall_aware_ranker(config: AnalysisConfig, split: SplitData) -> tuple[p
     user_vec_map = _build_user_vectors(split, article_vectors, article_id_to_index)
     article_to_code, _, diagnostics = fit_semantic_ids(config, article_vectors, index_to_article_id)
     max_dedup = int(diagnostics.get("max_collision_size", 1) or 1)
+    sid_sizes = list(config.generative.semantic_codebook_sizes) + [max_dedup]
+    code_len = len(sid_sizes)
     article_ctx, user_ctx, user_last_code = _build_context_maps(split, article_to_code)
     diagnostics.update({"model_type": "recall-aware neural ranker with SID/meta fusion", "uses_best_recall_candidates": True})
     save_json(diagnostics, out_dir / "recall_aware_ranker_diagnostics.json")
@@ -344,15 +349,14 @@ def run_recall_aware_ranker(config: AnalysisConfig, split: SplitData) -> tuple[p
     recall_base = train_df[RECALL_FEATURE_COLS].replace([np.inf, -np.inf], 0).fillna(0).astype(np.float32)
     recall_mean = recall_base.mean()
     recall_std = recall_base.std(ddof=0).replace(0, 1.0)
-    meta_base, _ = _meta_frame(train_df, article_to_code, article_ctx, user_ctx, user_last_code)
+    meta_base, _ = _meta_frame(train_df, article_to_code, article_ctx, user_ctx, user_last_code, code_len)
     meta_mean = meta_base.mean()
     meta_std = meta_base.std(ddof=0).replace(0, 1.0)
-    arrays = _prepare_arrays(train_df, user_vec_map, article_vectors, article_id_to_index, recall_mean, recall_std, meta_mean, meta_std, article_to_code, article_ctx, user_ctx, user_last_code)
+    arrays = _prepare_arrays(train_df, user_vec_map, article_vectors, article_id_to_index, recall_mean, recall_std, meta_mean, meta_std, article_to_code, article_ctx, user_ctx, user_last_code, code_len)
     user_vecs, cand_vecs, recall_feats, meta_feats, sid_codes = arrays
     labels = train_df["label"].astype(np.float32).to_numpy()
 
     device = torch.device("cuda" if config.use_gpu and torch.cuda.is_available() else "cpu")
-    sid_sizes = list(config.generative.semantic_codebook_sizes) + [max_dedup]
     model = RecallAwareRanker(article_vectors.shape[1], len(RECALL_FEATURE_COLS), len(META_FEATURE_COLS), sid_sizes).to(device)
     dataset = RecallAwareDataset(user_vecs, cand_vecs, recall_feats, meta_feats, sid_codes, labels)
     loader = DataLoader(dataset, batch_size=4096, shuffle=True)
@@ -374,10 +378,10 @@ def run_recall_aware_ranker(config: AnalysisConfig, split: SplitData) -> tuple[p
         log(f"recall-aware ranker epoch={epoch + 1} loss={total / max(1, len(loader)):.6f}")
 
     valid_candidates = candidates[candidates["user_id"].isin(valid_users)].copy()
-    valid_scored = _predict_in_chunks(model, valid_candidates, user_vec_map, article_vectors, article_id_to_index, recall_mean, recall_std, meta_mean, meta_std, article_to_code, article_ctx, user_ctx, user_last_code, device)
+    valid_scored = _predict_in_chunks(model, valid_candidates, user_vec_map, article_vectors, article_id_to_index, recall_mean, recall_std, meta_mean, meta_std, article_to_code, article_ctx, user_ctx, user_last_code, code_len, device)
     valid_labels = split.valid_label[split.valid_label["user_id"].isin(valid_users)]
     valid_metric = evaluate_topk(valid_scored, valid_labels)
-    all_scored = _predict_in_chunks(model, candidates, user_vec_map, article_vectors, article_id_to_index, recall_mean, recall_std, meta_mean, meta_std, article_to_code, article_ctx, user_ctx, user_last_code, device)
+    all_scored = _predict_in_chunks(model, candidates, user_vec_map, article_vectors, article_id_to_index, recall_mean, recall_std, meta_mean, meta_std, article_to_code, article_ctx, user_ctx, user_last_code, code_len, device)
     final_metric = evaluate_topk(all_scored, split.valid_label)
     metric_df = pd.DataFrame(
         [

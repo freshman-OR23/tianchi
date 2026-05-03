@@ -5,14 +5,30 @@ from collections import defaultdict
 import numpy as np
 import pandas as pd
 from sklearn.cluster import MiniBatchKMeans
+from sklearn.decomposition import PCA
 
 from ..config import AnalysisConfig
 from ..utils import normalize_rows
 
 
-def build_semantic_features(article_vectors: np.ndarray) -> np.ndarray:
-    """GRID 风格：SID 主要由比赛提供的 article embedding 经过 residual quantization 学出。"""
-    return normalize_rows(article_vectors[1:]).astype(np.float32)
+def build_semantic_features(article_vectors: np.ndarray, whitening_dim: int = 128) -> tuple[np.ndarray, dict[str, float | int | bool]]:
+    """GRID 风格：比赛 article embedding -> L2 norm -> PCA whitening -> L2 norm。
+
+    whitening 用来削弱 embedding 中过强主成分，避免 KMeans 被少数方向支配。
+    """
+
+    base = normalize_rows(article_vectors[1:]).astype(np.float32)
+    dim = min(int(whitening_dim), base.shape[1], max(2, base.shape[0] - 1))
+    if dim < 2:
+        return base, {"whitening": False, "whitening_dim": 0}
+    pca = PCA(n_components=dim, whiten=True, random_state=0)
+    whitened = pca.fit_transform(base).astype(np.float32)
+    whitened = normalize_rows(whitened).astype(np.float32)
+    return whitened, {
+        "whitening": True,
+        "whitening_dim": int(dim),
+        "pca_explained_variance_ratio_sum": float(pca.explained_variance_ratio_.sum()),
+    }
 
 
 def fit_semantic_ids(
@@ -20,7 +36,7 @@ def fit_semantic_ids(
     article_vectors: np.ndarray,
     index_to_article_id: np.ndarray,
 ) -> tuple[dict[int, tuple[int, ...]], dict[tuple[int, ...], list[int]], dict[str, float]]:
-    feats = build_semantic_features(article_vectors)
+    feats, feature_diag = build_semantic_features(article_vectors)
     residual = feats.copy()
     codes = []
     layer_sizes = list(config.generative.semantic_codebook_sizes)
@@ -64,5 +80,6 @@ def fit_semantic_ids(
         "max_collision_size": int(max(collisions) if collisions else 0),
         "semantic_codebook_sizes": list(layer_sizes),
         "generation_codebook_sizes": list(layer_sizes) + [dedup_codebook_size],
+        **feature_diag,
     }
     return dedup_article_to_code, dict(dedup_code_to_articles), diagnostics
