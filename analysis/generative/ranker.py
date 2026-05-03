@@ -42,19 +42,32 @@ RECALL_FEATURE_COLS = [
     "pred_score",
 ]
 
+META_FEATURE_COLS = [
+    "article_click_cnt_log",
+    "article_user_cnt_log",
+    "article_created_gap_abs_days",
+    "article_words_diff",
+    "is_last_category_match",
+    "is_pref_category_match",
+    "sid_prefix_last_match",
+]
+
 
 class RecallAwareDataset(Dataset):
     def __init__(
         self,
-        df: pd.DataFrame,
         user_vecs: np.ndarray,
         cand_vecs: np.ndarray,
         recall_feats: np.ndarray,
+        meta_feats: np.ndarray,
+        sid_codes: np.ndarray,
         labels: np.ndarray,
     ) -> None:
         self.user_vecs = user_vecs
         self.cand_vecs = cand_vecs
         self.recall_feats = recall_feats
+        self.meta_feats = meta_feats
+        self.sid_codes = sid_codes
         self.labels = labels
 
     def __len__(self) -> int:
@@ -65,33 +78,47 @@ class RecallAwareDataset(Dataset):
             torch.tensor(self.user_vecs[idx], dtype=torch.float32),
             torch.tensor(self.cand_vecs[idx], dtype=torch.float32),
             torch.tensor(self.recall_feats[idx], dtype=torch.float32),
+            torch.tensor(self.meta_feats[idx], dtype=torch.float32),
+            torch.tensor(self.sid_codes[idx], dtype=torch.long),
             torch.tensor(self.labels[idx], dtype=torch.float32),
         )
 
 
 class RecallAwareRanker(nn.Module):
-    """FFN 融合文章 embedding、用户历史 embedding 和多路召回动态特征。"""
+    """召回感知神经排序器：FFN 融合内容 embedding、SID embedding、召回动态特征和文章上下文。"""
 
-    def __init__(self, emb_dim: int, recall_dim: int, hidden_dim: int = 256) -> None:
+    def __init__(self, emb_dim: int, recall_dim: int, meta_dim: int, sid_sizes: list[int], hidden_dim: int = 320) -> None:
         super().__init__()
         self.user_proj = nn.Sequential(nn.Linear(emb_dim, hidden_dim), nn.ReLU(), nn.LayerNorm(hidden_dim))
         self.item_proj = nn.Sequential(nn.Linear(emb_dim, hidden_dim), nn.ReLU(), nn.LayerNorm(hidden_dim))
-        self.recall_proj = nn.Sequential(nn.Linear(recall_dim, 96), nn.ReLU(), nn.LayerNorm(96))
+        self.recall_proj = nn.Sequential(nn.Linear(recall_dim, 128), nn.ReLU(), nn.LayerNorm(128))
+        self.meta_proj = nn.Sequential(nn.Linear(meta_dim, 64), nn.ReLU(), nn.LayerNorm(64))
+        self.sid_embs = nn.ModuleList([nn.Embedding(max(1, int(size)), 32) for size in sid_sizes])
+        self.sid_proj = nn.Sequential(nn.Linear(32 * len(sid_sizes), 96), nn.ReLU(), nn.LayerNorm(96))
         self.scorer = nn.Sequential(
-            nn.Linear(hidden_dim * 4 + 96, hidden_dim),
+            nn.Linear(hidden_dim * 4 + 128 + 64 + 96, hidden_dim),
             nn.ReLU(),
-            nn.Dropout(0.15),
-            nn.Linear(hidden_dim, 64),
+            nn.Dropout(0.12),
+            nn.Linear(hidden_dim, 96),
             nn.ReLU(),
-            nn.Linear(64, 1),
+            nn.Linear(96, 1),
         )
 
-    def forward(self, user_vec: torch.Tensor, item_vec: torch.Tensor, recall_feat: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        user_vec: torch.Tensor,
+        item_vec: torch.Tensor,
+        recall_feat: torch.Tensor,
+        meta_feat: torch.Tensor,
+        sid_codes: torch.Tensor,
+    ) -> torch.Tensor:
         u = self.user_proj(user_vec)
         v = self.item_proj(item_vec)
         r = self.recall_proj(recall_feat)
-        x = torch.cat([u, v, u * v, torch.abs(u - v), r], dim=1)
-        return self.scorer(x).squeeze(1)
+        m = self.meta_proj(meta_feat)
+        sid_parts = [emb(sid_codes[:, idx].clamp(0, emb.num_embeddings - 1)) for idx, emb in enumerate(self.sid_embs)]
+        sid = self.sid_proj(torch.cat(sid_parts, dim=1))
+        return self.scorer(torch.cat([u, v, u * v, torch.abs(u - v), r, m, sid], dim=1)).squeeze(1)
 
 
 def _normalize_rows(arr: np.ndarray) -> np.ndarray:
@@ -117,6 +144,88 @@ def _build_user_vectors(split: SplitData, article_vectors: np.ndarray, article_i
     return user_vecs
 
 
+def _prefix_match(a: tuple[int, ...] | None, b: tuple[int, ...] | None) -> int:
+    if a is None or b is None:
+        return 0
+    cnt = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        cnt += 1
+    return cnt
+
+
+def _build_context_maps(
+    split: SplitData,
+    article_to_code: dict[int, tuple[int, ...]],
+) -> tuple[dict[int, dict[str, float]], dict[int, dict[str, float]], dict[int, tuple[int, ...] | None]]:
+    article_meta = split.articles.set_index("article_id")
+    stats = (
+        split.train_no_label.groupby("click_article_id")
+        .agg(article_click_cnt=("user_id", "count"), article_user_cnt=("user_id", "nunique"))
+        .rename_axis("article_id")
+    )
+    article_meta = article_meta.join(stats, how="left").fillna({"article_click_cnt": 0, "article_user_cnt": 0})
+    article_ctx = {
+        int(aid): {
+            "category_id": float(row["category_id"]),
+            "created_at_ts": float(row["created_at_ts"]),
+            "words_count": float(row["words_count"]),
+            "article_click_cnt_log": float(np.log1p(row["article_click_cnt"])),
+            "article_user_cnt_log": float(np.log1p(row["article_user_cnt"])),
+        }
+        for aid, row in article_meta.iterrows()
+    }
+    article_cat = article_meta["category_id"].astype(int).to_dict()
+    article_words = article_meta["words_count"].astype(float).to_dict()
+    user_ctx: dict[int, dict[str, float]] = {}
+    user_last_code: dict[int, tuple[int, ...] | None] = {}
+    for q in split.valid_query.itertuples(index=False):
+        hist = [int(x) for x in q.history_items]
+        cats = [article_cat.get(item, -1) for item in hist]
+        words = [article_words.get(item, 0.0) for item in hist]
+        pref_cat = max(set(cats), key=cats.count) if cats else -1
+        user_ctx[int(q.user_id)] = {
+            "last_ts": float(q.last_click_ts),
+            "last_category": float(cats[-1] if cats else -1),
+            "pref_category": float(pref_cat),
+            "avg_words": float(np.mean(words) if words else 0.0),
+        }
+        user_last_code[int(q.user_id)] = article_to_code.get(hist[-1]) if hist else None
+    return article_ctx, user_ctx, user_last_code
+
+
+def _meta_frame(
+    df: pd.DataFrame,
+    article_to_code: dict[int, tuple[int, ...]],
+    article_ctx: dict[int, dict[str, float]],
+    user_ctx: dict[int, dict[str, float]],
+    user_last_code: dict[int, tuple[int, ...] | None],
+) -> tuple[pd.DataFrame, np.ndarray]:
+    sid_codes = np.zeros((len(df), 4), dtype=np.int64)
+    rows = []
+    for idx, row in enumerate(df[["user_id", "click_article_id"]].itertuples(index=False)):
+        user_id = int(row.user_id)
+        aid = int(row.click_article_id)
+        code = article_to_code.get(aid, tuple())
+        for pos, value in enumerate(code[:4]):
+            sid_codes[idx, pos] = int(value)
+        actx = article_ctx.get(aid, {})
+        uctx = user_ctx.get(user_id, {})
+        rows.append(
+            {
+                "article_click_cnt_log": actx.get("article_click_cnt_log", 0.0),
+                "article_user_cnt_log": actx.get("article_user_cnt_log", 0.0),
+                "article_created_gap_abs_days": abs(actx.get("created_at_ts", 0.0) - uctx.get("last_ts", 0.0)) / (24 * 60 * 60 * 1000),
+                "article_words_diff": abs(actx.get("words_count", 0.0) - uctx.get("avg_words", 0.0)),
+                "is_last_category_match": float(actx.get("category_id", -1) == uctx.get("last_category", -2)),
+                "is_pref_category_match": float(actx.get("category_id", -1) == uctx.get("pref_category", -2)),
+                "sid_prefix_last_match": float(_prefix_match(code, user_last_code.get(user_id))),
+            }
+        )
+    return pd.DataFrame(rows, columns=META_FEATURE_COLS).astype(np.float32), sid_codes
+
+
 def _prepare_arrays(
     df: pd.DataFrame,
     user_vec_map: dict[int, np.ndarray],
@@ -124,18 +233,26 @@ def _prepare_arrays(
     article_id_to_index: dict[int, int],
     recall_mean: pd.Series,
     recall_std: pd.Series,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    meta_mean: pd.Series,
+    meta_std: pd.Series,
+    article_to_code: dict[int, tuple[int, ...]],
+    article_ctx: dict[int, dict[str, float]],
+    user_ctx: dict[int, dict[str, float]],
+    user_last_code: dict[int, tuple[int, ...] | None],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     emb_dim = article_vectors.shape[1]
     user_vecs = np.zeros((len(df), emb_dim), dtype=np.float32)
     cand_vecs = np.zeros((len(df), emb_dim), dtype=np.float32)
     for start in range(0, len(df), 250000):
         sub = df.iloc[start : start + 250000]
         user_vecs[start : start + len(sub)] = np.vstack([user_vec_map.get(int(uid), np.zeros(emb_dim, dtype=np.float32)) for uid in sub["user_id"].to_numpy()])
-        cand_indices = sub["click_article_id"].astype(int).map(article_id_to_index).fillna(0).astype(np.int32).to_numpy()
-        cand_vecs[start : start + len(sub)] = article_vectors[cand_indices]
-    recall_feats = df[RECALL_FEATURE_COLS].replace([np.inf, -np.inf], 0).fillna(0).astype(np.float32)
-    recall_feats = ((recall_feats - recall_mean) / recall_std.replace(0, 1.0)).fillna(0).to_numpy(np.float32)
-    return user_vecs, cand_vecs, recall_feats
+        cand_idx = sub["click_article_id"].astype(int).map(article_id_to_index).fillna(0).astype(np.int32).to_numpy()
+        cand_vecs[start : start + len(sub)] = article_vectors[cand_idx]
+    recall = df[RECALL_FEATURE_COLS].replace([np.inf, -np.inf], 0).fillna(0).astype(np.float32)
+    recall_feats = ((recall - recall_mean) / recall_std.replace(0, 1.0)).fillna(0).to_numpy(np.float32)
+    meta, sid_codes = _meta_frame(df, article_to_code, article_ctx, user_ctx, user_last_code)
+    meta_feats = ((meta - meta_mean) / meta_std.replace(0, 1.0)).fillna(0).to_numpy(np.float32)
+    return user_vecs, cand_vecs, recall_feats, meta_feats, sid_codes
 
 
 def _sample_rank_training_df(
@@ -143,19 +260,15 @@ def _sample_rank_training_df(
     label_df: pd.DataFrame,
     train_users: set[int],
     random_state: int,
-    top_neg_per_user: int = 40,
+    top_neg_per_user: int = 80,
     rand_neg_per_user: int = 20,
 ) -> pd.DataFrame:
     df = candidates[candidates["user_id"].isin(train_users)].merge(label_df, on="user_id", how="left")
     df["label"] = (df["click_article_id"] == df["label_article_id"]).astype(np.int8)
     pos_df = df[df["label"] == 1].copy()
-    top_neg = df[df["label"] == 0].sort_values(["user_id", "pred_score"], ascending=[True, False]).groupby("user_id").head(top_neg_per_user)
-    rand_neg = (
-        df[df["label"] == 0]
-        .sample(frac=1.0, random_state=random_state)
-        .groupby("user_id")
-        .head(rand_neg_per_user)
-    )
+    neg = df[df["label"] == 0]
+    top_neg = neg.sort_values(["user_id", "pred_score"], ascending=[True, False]).groupby("user_id").head(top_neg_per_user)
+    rand_neg = neg.sample(frac=1.0, random_state=random_state).groupby("user_id").head(rand_neg_per_user)
     out = pd.concat([pos_df, top_neg, rand_neg], ignore_index=True).drop_duplicates(["user_id", "click_article_id"])
     return out.drop(columns=["label_article_id"])
 
@@ -168,6 +281,12 @@ def _predict_in_chunks(
     article_id_to_index: dict[int, int],
     recall_mean: pd.Series,
     recall_std: pd.Series,
+    meta_mean: pd.Series,
+    meta_std: pd.Series,
+    article_to_code: dict[int, tuple[int, ...]],
+    article_ctx: dict[int, dict[str, float]],
+    user_ctx: dict[int, dict[str, float]],
+    user_last_code: dict[int, tuple[int, ...] | None],
     device: torch.device,
     chunk_size: int = 300000,
 ) -> pd.DataFrame:
@@ -175,14 +294,18 @@ def _predict_in_chunks(
     model.eval()
     for start in range(0, len(candidates), chunk_size):
         sub = candidates.iloc[start : start + chunk_size].copy()
-        user_vecs, cand_vecs, recall_feats = _prepare_arrays(sub, user_vec_map, article_vectors, article_id_to_index, recall_mean, recall_std)
+        arrays = _prepare_arrays(sub, user_vec_map, article_vectors, article_id_to_index, recall_mean, recall_std, meta_mean, meta_std, article_to_code, article_ctx, user_ctx, user_last_code)
+        user_vecs, cand_vecs, recall_feats, meta_feats, sid_codes = arrays
         preds = []
         with torch.no_grad():
             for batch_start in range(0, len(sub), 4096):
-                u = torch.tensor(user_vecs[batch_start : batch_start + 4096], dtype=torch.float32, device=device)
-                v = torch.tensor(cand_vecs[batch_start : batch_start + 4096], dtype=torch.float32, device=device)
-                r = torch.tensor(recall_feats[batch_start : batch_start + 4096], dtype=torch.float32, device=device)
-                preds.append(torch.sigmoid(model(u, v, r)).detach().cpu().numpy())
+                sl = slice(batch_start, batch_start + 4096)
+                u = torch.tensor(user_vecs[sl], dtype=torch.float32, device=device)
+                v = torch.tensor(cand_vecs[sl], dtype=torch.float32, device=device)
+                r = torch.tensor(recall_feats[sl], dtype=torch.float32, device=device)
+                m = torch.tensor(meta_feats[sl], dtype=torch.float32, device=device)
+                s = torch.tensor(sid_codes[sl], dtype=torch.long, device=device)
+                preds.append(torch.sigmoid(model(u, v, r, m, s)).detach().cpu().numpy())
         scored = sub[["user_id", "click_article_id"]].copy()
         scored["pred_score"] = np.concatenate(preds).astype(np.float32)
         rows.append(scored)
@@ -210,22 +333,28 @@ def run_recall_aware_ranker(config: AnalysisConfig, split: SplitData) -> tuple[p
     article_vectors, article_id_to_index, index_to_article_id = load_article_embeddings(config.root_dir, needed)
     article_vectors = _normalize_rows(article_vectors)
     user_vec_map = _build_user_vectors(split, article_vectors, article_id_to_index)
-
-    # 保留 SID 诊断，证明该方案仍复用生成式 Semantic ID 资产；排序模型主体使用 embedding+召回特征。
     article_to_code, _, diagnostics = fit_semantic_ids(config, article_vectors, index_to_article_id)
-    diagnostics.update({"model_type": "recall-aware neural ranker", "uses_best_recall_candidates": True})
+    max_dedup = int(diagnostics.get("max_collision_size", 1) or 1)
+    article_ctx, user_ctx, user_last_code = _build_context_maps(split, article_to_code)
+    diagnostics.update({"model_type": "recall-aware neural ranker with SID/meta fusion", "uses_best_recall_candidates": True})
     save_json(diagnostics, out_dir / "recall_aware_ranker_diagnostics.json")
 
     log("recall-aware ranker: sampling train negatives")
     train_df = _sample_rank_training_df(candidates, split.valid_label, train_users, config.random_state)
-    recall_mean = train_df[RECALL_FEATURE_COLS].replace([np.inf, -np.inf], 0).fillna(0).astype(np.float32).mean()
-    recall_std = train_df[RECALL_FEATURE_COLS].replace([np.inf, -np.inf], 0).fillna(0).astype(np.float32).std(ddof=0).replace(0, 1.0)
-    user_vecs, cand_vecs, recall_feats = _prepare_arrays(train_df, user_vec_map, article_vectors, article_id_to_index, recall_mean, recall_std)
+    recall_base = train_df[RECALL_FEATURE_COLS].replace([np.inf, -np.inf], 0).fillna(0).astype(np.float32)
+    recall_mean = recall_base.mean()
+    recall_std = recall_base.std(ddof=0).replace(0, 1.0)
+    meta_base, _ = _meta_frame(train_df, article_to_code, article_ctx, user_ctx, user_last_code)
+    meta_mean = meta_base.mean()
+    meta_std = meta_base.std(ddof=0).replace(0, 1.0)
+    arrays = _prepare_arrays(train_df, user_vec_map, article_vectors, article_id_to_index, recall_mean, recall_std, meta_mean, meta_std, article_to_code, article_ctx, user_ctx, user_last_code)
+    user_vecs, cand_vecs, recall_feats, meta_feats, sid_codes = arrays
     labels = train_df["label"].astype(np.float32).to_numpy()
 
     device = torch.device("cuda" if config.use_gpu and torch.cuda.is_available() else "cpu")
-    model = RecallAwareRanker(article_vectors.shape[1], len(RECALL_FEATURE_COLS)).to(device)
-    dataset = RecallAwareDataset(train_df, user_vecs, cand_vecs, recall_feats, labels)
+    sid_sizes = list(config.generative.semantic_codebook_sizes) + [max_dedup]
+    model = RecallAwareRanker(article_vectors.shape[1], len(RECALL_FEATURE_COLS), len(META_FEATURE_COLS), sid_sizes).to(device)
+    dataset = RecallAwareDataset(user_vecs, cand_vecs, recall_feats, meta_feats, sid_codes, labels)
     loader = DataLoader(dataset, batch_size=4096, shuffle=True)
     pos = max(1.0, float(labels.sum()))
     neg = max(1.0, float(len(labels) - labels.sum()))
@@ -234,10 +363,10 @@ def run_recall_aware_ranker(config: AnalysisConfig, split: SplitData) -> tuple[p
     model.train()
     for epoch in range(config.mode_config.generative_epochs):
         total = 0.0
-        for u, v, r, y in loader:
-            u, v, r, y = u.to(device), v.to(device), r.to(device), y.to(device)
+        for u, v, r, m, s, y in loader:
+            u, v, r, m, s, y = u.to(device), v.to(device), r.to(device), m.to(device), s.to(device), y.to(device)
             opt.zero_grad(set_to_none=True)
-            loss = loss_fn(model(u, v, r), y)
+            loss = loss_fn(model(u, v, r, m, s), y)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -245,16 +374,15 @@ def run_recall_aware_ranker(config: AnalysisConfig, split: SplitData) -> tuple[p
         log(f"recall-aware ranker epoch={epoch + 1} loss={total / max(1, len(loader)):.6f}")
 
     valid_candidates = candidates[candidates["user_id"].isin(valid_users)].copy()
-    valid_scored = _predict_in_chunks(model, valid_candidates, user_vec_map, article_vectors, article_id_to_index, recall_mean, recall_std, device)
+    valid_scored = _predict_in_chunks(model, valid_candidates, user_vec_map, article_vectors, article_id_to_index, recall_mean, recall_std, meta_mean, meta_std, article_to_code, article_ctx, user_ctx, user_last_code, device)
     valid_labels = split.valid_label[split.valid_label["user_id"].isin(valid_users)]
     valid_metric = evaluate_topk(valid_scored, valid_labels)
-
-    all_scored = _predict_in_chunks(model, candidates, user_vec_map, article_vectors, article_id_to_index, recall_mean, recall_std, device)
+    all_scored = _predict_in_chunks(model, candidates, user_vec_map, article_vectors, article_id_to_index, recall_mean, recall_std, meta_mean, meta_std, article_to_code, article_ctx, user_ctx, user_last_code, device)
     final_metric = evaluate_topk(all_scored, split.valid_label)
     metric_df = pd.DataFrame(
         [
-            metrics_row("generative", "rank_valid", "recall_aware_neural_ranker", valid_metric),
-            metrics_row("generative", "final_refit_style", "recall_aware_neural_ranker", final_metric),
+            metrics_row("generative", "rank_valid", "recall_aware_neural_ranker_v2", valid_metric),
+            metrics_row("generative", "final_refit_style", "recall_aware_neural_ranker_v2", final_metric),
         ]
     )
     save_csv(valid_scored, out_dir / "recall_aware_rank_valid_predictions.csv")
