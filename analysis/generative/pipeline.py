@@ -12,6 +12,7 @@ from ..data import SplitData, load_article_embeddings
 from ..metrics import evaluate_topk, metrics_row
 from ..utils import ensure_dir, log, save_csv, save_json
 from .model import GenerativeTransformer
+from .ranker import run_recall_aware_ranker
 from .semantic_id import fit_semantic_ids
 
 
@@ -396,4 +397,11 @@ def run_generative(config: AnalysisConfig, split: SplitData) -> tuple[pd.DataFra
     metrics = pd.DataFrame([metrics_row("generative", "final", "semantic_transformer", metric)])
     save_csv(preds, out_dir / "generative_predictions.csv")
     save_csv(metrics, out_dir / "generative_metrics.csv")
+    merged_path = config.output_dir / "best" / "merged_candidates.csv"
+    if merged_path.exists():
+        rank_metrics, rank_preds = run_recall_aware_ranker(config, split)
+        metrics = pd.concat([metrics, rank_metrics], ignore_index=True)
+        save_csv(metrics, out_dir / "generative_all_metrics.csv")
+        return metrics, rank_preds
+    log("recall-aware ranker skipped: best merged_candidates.csv not found")
     return metrics, preds
