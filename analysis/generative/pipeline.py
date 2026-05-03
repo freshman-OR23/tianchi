@@ -11,12 +11,12 @@ from ..config import AnalysisConfig
 from ..data import SplitData, load_article_embeddings
 from ..metrics import evaluate_topk, metrics_row
 from ..utils import ensure_dir, log, save_csv, save_json
-from .model import GenerativeTransformer
+from .model import GenerativeTransformer, TigerEncoderDecoder
 from .ranker import run_recall_aware_ranker
 from .semantic_id import fit_semantic_ids
 
 
-PAD, BOS = 0, 1
+PAD, BOS, MASK = 0, 1, 2
 
 
 def _bucket_time_gap(delta_ms: int) -> int:
@@ -89,7 +89,7 @@ class GenerativeDataset(Dataset):
         self.layer_offsets = layer_offsets
         self.max_items = config.generative.max_seq_items
         self.codebooks = len(layer_offsets)
-        self.samples: list[tuple[UserSequence, int]] = []
+        self.samples: list[tuple[int, UserSequence, int]] = []
 
         sorted_click = train_click.sort_values(["user_id", "click_timestamp"])
         for _, group in sorted_click.groupby("user_id", sort=False):
@@ -99,28 +99,40 @@ class GenerativeDataset(Dataset):
             if len(coded_positions) < 2:
                 continue
             seq = UserSequence(items=items, times=times)
+            user_id = int(group["user_id"].iloc[0])
             for pos in coded_positions[1:]:
-                self.samples.append((seq, pos))
+                self.samples.append((user_id, seq, pos))
 
         self.max_len = 1 + (self.max_items + 1) * self.codebooks
+        self.max_encoder_len = self.max_items * self.codebooks
+        self.max_decoder_len = self.codebooks
 
     def __len__(self) -> int:
         return len(self.samples)
 
-    def _build_tokens(self, seq: UserSequence, pos: int) -> tuple[list[int], list[int], list[int]]:
+    def _build_tokens(self, seq: UserSequence, pos: int, augment: bool = False) -> tuple[list[int], list[int], list[int]]:
         target_item = seq.items[pos]
-        start = max(0, pos - self.max_items)
+        # GRID 的 collate_with_sid_causal_duplicate 思想：训练时允许从用户历史里抽连续子序列。
+        if augment and pos > 2:
+            min_start = max(0, pos - self.max_items)
+            start = int(np.random.randint(min_start, pos))
+        else:
+            start = max(0, pos - self.max_items)
         hist_items = seq.items[start:pos]
         hist_times = seq.times[start:pos]
         tokens = [BOS]
         time_buckets = [0]
 
         for h_idx, item in enumerate(hist_items):
+            if augment and np.random.rand() < 0.08:
+                continue
             code = self.article_to_code.get(item)
             if code is None:
                 continue
             gap = 0 if h_idx == 0 else _bucket_time_gap(hist_times[h_idx] - hist_times[h_idx - 1])
             encoded = _encode_code(code, self.layer_offsets)
+            if augment:
+                encoded = [MASK if np.random.rand() < 0.04 else token for token in encoded]
             tokens.extend(encoded)
             time_buckets.extend([gap] * self.codebooks)
 
@@ -133,18 +145,46 @@ class GenerativeDataset(Dataset):
         return tokens[: self.max_len], time_buckets[: self.max_len], target_tokens
 
     def __getitem__(self, idx: int):
-        seq, pos = self.samples[idx]
-        tokens, time_buckets, _ = self._build_tokens(seq, pos)
+        _, seq, pos = self.samples[idx]
+        tokens, time_buckets, _ = self._build_tokens(seq, pos, augment=True)
         pad_len = self.max_len - len(tokens)
         tokens = tokens + [PAD] * pad_len
         time_buckets = time_buckets + [0] * pad_len
         return torch.tensor(tokens, dtype=torch.long), torch.tensor(time_buckets, dtype=torch.long)
 
 
+class TigerGenerativeDataset(GenerativeDataset):
+    def __getitem__(self, idx: int):
+        user_id, seq, pos = self.samples[idx]
+        tokens, time_buckets, target_tokens = self._build_tokens(seq, pos, augment=True)
+        encoder_tokens = tokens[1 : -self.codebooks] if len(tokens) > self.codebooks + 1 else []
+        encoder_times = time_buckets[1 : 1 + len(encoder_tokens)]
+        encoder_tokens = encoder_tokens[-self.max_encoder_len :]
+        encoder_times = encoder_times[-self.max_encoder_len :]
+        enc_pad = self.max_encoder_len - len(encoder_tokens)
+        decoder_input = [BOS] + target_tokens[:-1]
+        return (
+            torch.tensor(encoder_tokens + [PAD] * enc_pad, dtype=torch.long),
+            torch.tensor(encoder_times + [0] * enc_pad, dtype=torch.long),
+            torch.tensor(decoder_input, dtype=torch.long),
+            torch.tensor(target_tokens, dtype=torch.long),
+            torch.tensor(user_id, dtype=torch.long),
+        )
+
+
 def _collate(batch):
     tokens = torch.stack([x[0] for x in batch])
     times = torch.stack([x[1] for x in batch])
     return tokens[:, :-1], times[:, :-1], tokens[:, 1:]
+
+
+def _tiger_collate(batch):
+    enc = torch.stack([x[0] for x in batch])
+    times = torch.stack([x[1] for x in batch])
+    dec = torch.stack([x[2] for x in batch])
+    target = torch.stack([x[3] for x in batch])
+    users = torch.stack([x[4] for x in batch])
+    return enc, times, dec, target, users
 
 
 def _loss_by_layer(
@@ -165,6 +205,22 @@ def _loss_by_layer(
         losses.append(loss_fn(logits, labels))
     if not losses:
         return hidden.sum() * 0.0
+    return torch.stack(losses).mean()
+
+
+def _tiger_loss_by_layer(
+    model: TigerEncoderDecoder,
+    hidden: torch.Tensor,
+    target_tokens: torch.Tensor,
+    offsets: list[int],
+    layer_sizes: list[int],
+    loss_fn: torch.nn.Module,
+) -> torch.Tensor:
+    losses = []
+    for layer_idx, (offset, size) in enumerate(zip(offsets, layer_sizes)):
+        labels = target_tokens[:, layer_idx] - offset
+        logits = model.logits_for_layer(hidden[:, layer_idx], layer_idx)
+        losses.append(loss_fn(logits, labels))
     return torch.stack(losses).mean()
 
 
@@ -313,6 +369,88 @@ def _batch_score_recall(
     return preds, diag
 
 
+def _batch_score_recall_tiger(
+    model: TigerEncoderDecoder,
+    valid_query: pd.DataFrame,
+    article_to_code: dict[int, tuple[int, ...]],
+    layer_offsets: list[int],
+    layer_sizes: list[int],
+    popularity: dict[int, int],
+    max_items: int,
+    recall_num: int,
+    device,
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    article_ids = np.asarray(sorted(article_to_code), dtype=np.int32)
+    code_matrix = np.asarray([article_to_code[int(aid)] for aid in article_ids], dtype=np.int32)
+    article_pos = {int(aid): idx for idx, aid in enumerate(article_ids.tolist())}
+    pop_arr = np.log1p(np.asarray([popularity.get(int(aid), 0) for aid in article_ids], dtype=np.float32))
+    rows: list[list[float | int]] = []
+    empty_users = 0
+    batch_size = 256
+    topn = min(max(recall_num * 4, 200), len(article_ids))
+    queries = list(valid_query.itertuples(index=False))
+    max_encoder_len = max_items * len(layer_sizes)
+
+    for start in range(0, len(queries), batch_size):
+        batch = queries[start : start + batch_size]
+        enc_rows, time_rows, user_ids = [], [], []
+        for q in batch:
+            prefix, tb = _history_prefix(q, article_to_code, layer_offsets, max_items)
+            enc = prefix[1:][-max_encoder_len:]
+            et = tb[1:][-max_encoder_len:]
+            enc_rows.append(enc)
+            time_rows.append(et)
+            user_ids.append(int(q.user_id))
+        x = torch.full((len(batch), max_encoder_len), PAD, dtype=torch.long, device=device)
+        t = torch.zeros((len(batch), max_encoder_len), dtype=torch.long, device=device)
+        for row_idx, (enc, et) in enumerate(zip(enc_rows, time_rows)):
+            if enc:
+                x[row_idx, : len(enc)] = torch.tensor(enc, dtype=torch.long, device=device)
+                t[row_idx, : len(et)] = torch.tensor(et, dtype=torch.long, device=device)
+        user_tensor = torch.tensor(user_ids, dtype=torch.long, device=device)
+        dec_input = torch.full((len(batch), len(layer_sizes)), BOS, dtype=torch.long, device=device)
+        with torch.no_grad():
+            memory, padding = model.encode(x, t, user_tensor)
+            hidden = model.decode(dec_input, memory, padding)
+            layer_logps = [
+                torch.log_softmax(model.logits_for_layer(hidden[:, layer_idx], layer_idx), dim=-1).detach().cpu().numpy()
+                for layer_idx in range(len(layer_sizes))
+            ]
+
+        scores = np.zeros((len(batch), len(article_ids)), dtype=np.float32)
+        for layer_idx in range(len(layer_sizes)):
+            scores += layer_logps[layer_idx][:, code_matrix[:, layer_idx]]
+        scores += 1e-6 * pop_arr[None, :]
+
+        for row_idx, q in enumerate(batch):
+            hist_set = set(int(x) for x in q.history_items)
+            for aid in hist_set:
+                pos = article_pos.get(aid)
+                if pos is not None:
+                    scores[row_idx, pos] = -np.inf
+            idx_part = np.argpartition(-scores[row_idx], kth=topn - 1)[:topn]
+            idx_order = idx_part[np.argsort(-scores[row_idx, idx_part])]
+            added = 0
+            seen: set[int] = set()
+            for idx in idx_order:
+                aid = int(article_ids[idx])
+                if aid in hist_set or aid in seen or not np.isfinite(scores[row_idx, idx]):
+                    continue
+                seen.add(aid)
+                rows.append([int(q.user_id), aid, float(scores[row_idx, idx])])
+                added += 1
+                if added >= recall_num:
+                    break
+            if added == 0:
+                empty_users += 1
+        if (start // batch_size) % 20 == 0:
+            log(f"tiger generative scoring users={min(start + batch_size, len(queries)):,}/{len(queries):,}")
+
+    preds = pd.DataFrame(rows, columns=["user_id", "click_article_id", "pred_score"])
+    diag = {"empty_user_count": int(empty_users), "valid_generated_code_count": int(len(rows)), "invalid_prefix_expansions_pruned": 0}
+    return preds, diag
+
+
 def run_generative(config: AnalysisConfig, split: SplitData) -> tuple[pd.DataFrame, pd.DataFrame]:
     out_dir = ensure_dir(config.output_dir / "generative")
     needed = set(split.train_no_label["click_article_id"].astype(int).tolist())
@@ -330,16 +468,16 @@ def run_generative(config: AnalysisConfig, split: SplitData) -> tuple[pd.DataFra
 
     diagnostics.update(
         {
-            "model_type": "GRID-inspired residual-kmeans + dedup SID + constrained beam Transformer",
+            "model_type": "TIGER-style encoder-decoder with user embedding, item dropping, token masking and contiguous subsequence augmentation",
             "layer_sizes": layer_sizes,
             "beam_size": int(config.generative.beam_size),
-            "full_eval_strategy": "batched_legal_sid_scoring",
+            "full_eval_strategy": "tiger_encoder_decoder_batched_legal_sid_scoring",
             "uses_competition_article_embedding": True,
         }
     )
     save_json(diagnostics, out_dir / "semantic_id_diagnostics.json")
 
-    dataset = GenerativeDataset(
+    dataset = TigerGenerativeDataset(
         split.train_no_label,
         article_to_code,
         article_created,
@@ -353,35 +491,36 @@ def run_generative(config: AnalysisConfig, split: SplitData) -> tuple[pd.DataFra
         return metrics, empty
 
     device = torch.device("cuda" if config.use_gpu and torch.cuda.is_available() else "cpu")
-    model = GenerativeTransformer(
+    model = TigerEncoderDecoder(
         layer_sizes,
         config.generative.d_model,
         config.generative.n_heads,
         config.generative.n_layers,
-        dataset.max_len,
+        dataset.max_encoder_len,
+        dataset.max_decoder_len,
         PAD,
     ).to(device)
-    loader = DataLoader(dataset, batch_size=config.generative.batch_size, shuffle=True, collate_fn=_collate)
+    loader = DataLoader(dataset, batch_size=config.generative.batch_size, shuffle=True, collate_fn=_tiger_collate)
     opt = torch.optim.AdamW(model.parameters(), lr=config.generative.learning_rate)
     loss_fn = torch.nn.CrossEntropyLoss()
     model.train()
     for epoch in range(config.mode_config.generative_epochs):
         total_loss = 0.0
-        for x, tb, y in loader:
-            x, tb, y = x.to(device), tb.to(device), y.to(device)
+        for x, tb, dec, y, users in loader:
+            x, tb, dec, y, users = x.to(device), tb.to(device), dec.to(device), y.to(device), users.to(device)
             opt.zero_grad(set_to_none=True)
-            hidden = model(x, tb)
-            loss = _loss_by_layer(model, hidden, y, layer_offsets, layer_sizes, loss_fn)
+            hidden = model(x, tb, users, dec)
+            loss = _tiger_loss_by_layer(model, hidden, y, layer_offsets, layer_sizes, loss_fn)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             total_loss += float(loss.item())
-        log(f"generative epoch={epoch + 1} loss={total_loss / max(1, len(loader)):.6f}")
+        log(f"tiger generative epoch={epoch + 1} loss={total_loss / max(1, len(loader)):.6f}")
 
     popularity = split.train_no_label["click_article_id"].value_counts().to_dict()
     model.eval()
-    log("generative: fast batched legal-SID scoring")
-    preds, infer_diag = _batch_score_recall(
+    log("tiger generative: fast batched legal-SID scoring")
+    preds, infer_diag = _batch_score_recall_tiger(
         model,
         split.valid_query,
         article_to_code,
