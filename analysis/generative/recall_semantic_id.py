@@ -4,6 +4,9 @@ from collections import defaultdict
 
 import numpy as np
 import pandas as pd
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
 from sklearn.cluster import MiniBatchKMeans
 from sklearn.decomposition import PCA
 
@@ -35,6 +38,62 @@ RECALL_PROFILE_COLS = [
     "rank_mean",
     "pred_score",
 ]
+
+
+class ResidualVectorQuantizer(nn.Module):
+    """轻量 RQ-VAE：encoder 输出连续表征，逐层残差量化后由 decoder 重构。"""
+
+    def __init__(self, input_dim: int, latent_dim: int, codebook_sizes: list[int], init_codebooks: list[np.ndarray]) -> None:
+        super().__init__()
+        # KMeans 初始化发生在输入特征空间；这里先用 identity encoder/decoder 保持空间对齐，
+        # 避免随机 MLP 把样本映射到另一个空间后导致码本塌缩。
+        if input_dim == latent_dim:
+            self.encoder = nn.Identity()
+            self.decoder = nn.Identity()
+        else:
+            self.encoder = nn.Sequential(
+                nn.Linear(input_dim, 192),
+                nn.ReLU(),
+                nn.LayerNorm(192),
+                nn.Linear(192, latent_dim),
+            )
+            self.decoder = nn.Sequential(
+                nn.Linear(latent_dim, 192),
+                nn.ReLU(),
+                nn.LayerNorm(192),
+                nn.Linear(192, input_dim),
+            )
+        self.codebooks = nn.ParameterList()
+        for size, init in zip(codebook_sizes, init_codebooks):
+            table = np.zeros((size, latent_dim), dtype=np.float32)
+            take = min(size, len(init))
+            table[:take] = init[:take]
+            if take < size:
+                table[take:] = np.random.normal(0, 0.02, size=(size - take, latent_dim)).astype(np.float32)
+            self.codebooks.append(nn.Parameter(torch.tensor(table, dtype=torch.float32)))
+
+    def quantize(self, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        residual = z
+        quantized_parts = []
+        code_indices = []
+        commit_loss = z.new_tensor(0.0)
+        for codebook in self.codebooks:
+            dist = torch.cdist(residual, codebook)
+            idx = torch.argmin(dist, dim=1)
+            q = codebook[idx]
+            quantized_parts.append(q)
+            code_indices.append(idx)
+            commit_loss = commit_loss + torch.mean((residual.detach() - q) ** 2) + 0.25 * torch.mean((residual - q.detach()) ** 2)
+            residual = residual - q
+        quantized = torch.stack(quantized_parts, dim=0).sum(dim=0)
+        quantized_st = z + (quantized - z).detach()
+        return quantized_st, torch.stack(code_indices, dim=1), commit_loss
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        z = self.encoder(x)
+        q, codes, commit_loss = self.quantize(z)
+        recon = self.decoder(q)
+        return recon, codes, commit_loss
 
 
 def _build_recall_profile(
@@ -86,6 +145,85 @@ def _build_recall_profile(
     }
 
 
+def _kmeans_init_codebooks(feats: np.ndarray, layer_sizes: list[int], random_state: int) -> list[np.ndarray]:
+    """用 Residual KMeans 初始化 RQ-VAE 的多层码本。"""
+
+    residual = feats.copy()
+    init_codebooks: list[np.ndarray] = []
+    for level, codebook_size in enumerate(layer_sizes):
+        kmeans = MiniBatchKMeans(
+            n_clusters=min(codebook_size, max(2, len(residual) // 2)),
+            random_state=random_state + 101 + level,
+            batch_size=4096,
+            n_init="auto",
+            max_iter=80,
+        )
+        code = kmeans.fit_predict(residual)
+        centers = kmeans.cluster_centers_.astype(np.float32)
+        init_codebooks.append(centers)
+        residual = residual - centers[code].astype(np.float32)
+    return init_codebooks
+
+
+def _fit_rqvae_codes(
+    feats: np.ndarray,
+    layer_sizes: list[int],
+    random_state: int,
+    use_gpu: bool,
+    epochs: int = 8,
+) -> tuple[np.ndarray, dict[str, float | int | list[int]]]:
+    """训练 RQ-VAE 并导出每个 item 的离散语义码。"""
+
+    torch.manual_seed(random_state)
+    np.random.seed(random_state)
+    latent_dim = feats.shape[1]
+    init_codebooks = _kmeans_init_codebooks(feats, layer_sizes, random_state)
+    model = ResidualVectorQuantizer(feats.shape[1], latent_dim, layer_sizes, init_codebooks)
+    device = torch.device("cuda" if use_gpu and torch.cuda.is_available() else "cpu")
+    model.to(device)
+    data = TensorDataset(torch.tensor(feats, dtype=torch.float32))
+    loader = DataLoader(data, batch_size=1024, shuffle=True)
+    opt = torch.optim.AdamW(model.parameters(), lr=6e-4, weight_decay=1e-5)
+    last_recon = 0.0
+    last_commit = 0.0
+    model.train()
+    for _ in range(epochs):
+        total_recon = 0.0
+        total_commit = 0.0
+        seen = 0
+        for (x,) in loader:
+            x = x.to(device)
+            opt.zero_grad(set_to_none=True)
+            recon, _, commit_loss = model(x)
+            recon_loss = torch.mean((recon - x) ** 2)
+            loss = recon_loss + 0.08 * commit_loss
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            total_recon += float(recon_loss.item()) * len(x)
+            total_commit += float(commit_loss.item()) * len(x)
+            seen += len(x)
+        last_recon = total_recon / max(1, seen)
+        last_commit = total_commit / max(1, seen)
+
+    model.eval()
+    code_chunks = []
+    with torch.no_grad():
+        for (x,) in DataLoader(data, batch_size=4096, shuffle=False):
+            _, codes, _ = model(x.to(device))
+            code_chunks.append(codes.detach().cpu().numpy().astype(np.int32))
+    code_arr = np.vstack(code_chunks)
+    usage = [int(len(np.unique(code_arr[:, idx]))) for idx in range(code_arr.shape[1])]
+    return code_arr, {
+        "sid_builder": "rqvae_with_kmeans_initialization",
+        "rqvae_epochs": int(epochs),
+        "rqvae_latent_dim": int(latent_dim),
+        "rqvae_recon_loss": float(last_recon),
+        "rqvae_commit_loss": float(last_commit),
+        "layer_unique": usage,
+    }
+
+
 def fit_recall_aware_semantic_ids(
     config: AnalysisConfig,
     article_vectors: np.ndarray,
@@ -103,21 +241,8 @@ def fit_recall_aware_semantic_ids(
     else:
         feats = content_feats
 
-    residual = feats.copy()
-    codes = []
     layer_sizes = list(config.generative.semantic_codebook_sizes)
-    for level, codebook_size in enumerate(layer_sizes):
-        kmeans = MiniBatchKMeans(
-            n_clusters=min(codebook_size, max(2, len(residual) // 2)),
-            random_state=config.random_state + 101 + level,
-            batch_size=4096,
-            n_init="auto",
-            max_iter=80,
-        )
-        code = kmeans.fit_predict(residual)
-        codes.append(code.astype(np.int32))
-        residual = residual - kmeans.cluster_centers_[code].astype(np.float32)
-    code_arr = np.vstack(codes).T
+    code_arr, rqvae_diag = _fit_rqvae_codes(feats, layer_sizes, config.random_state, config.use_gpu)
 
     base_article_to_code: dict[int, tuple[int, ...]] = {}
     base_code_to_articles: dict[tuple[int, ...], list[int]] = defaultdict(list)
@@ -145,8 +270,9 @@ def fit_recall_aware_semantic_ids(
         "semantic_codebook_sizes": layer_sizes,
         "generation_codebook_sizes": layer_sizes + [max_collision],
         "recall_weight": float(recall_weight),
-        "sid_feature_type": "content_embedding_plus_article_level_recall_profile",
+        "sid_feature_type": "rqvae_content_embedding_plus_article_level_recall_profile",
         **feature_diag,
         **recall_diag,
+        **rqvae_diag,
     }
     return article_to_code, dict(code_to_articles), diagnostics

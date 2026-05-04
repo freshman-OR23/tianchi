@@ -58,7 +58,7 @@ class DeepConfig:
 @dataclass(frozen=True)
 class GenerativeConfig:
     # 参考 GRID/TIGER：前三层使用 Residual KMeans 学语义层级，最后一层动态追加 de-dup id。
-    semantic_codebook_sizes: tuple[int, ...] = (128, 128, 256)
+    semantic_codebook_sizes: tuple[int, ...] = (32, 32, 32, 32)
     max_seq_items: int = 12
     d_model: int = 128
     n_heads: int = 4
@@ -106,7 +106,7 @@ def build_config(root_dir: Path, mode: str, routes: list[str], use_gpu: bool = T
     if mode not in MODE_CONFIGS:
         raise ValueError(f"Unsupported mode: {mode}. Choose from {sorted(MODE_CONFIGS)}")
     normalized_routes = tuple(route.strip() for route in routes if route.strip())
-    allowed = {"baseline", "best", "generative"}
+    allowed = {"baseline", "best", "generative", "grid"}
     unknown = set(normalized_routes) - allowed
     if unknown:
         raise ValueError(f"Unsupported routes: {sorted(unknown)}")

@@ -9,6 +9,7 @@ from .baseline.itemcf import run_baseline
 from .best.pipeline import run_best
 from .config import build_config
 from .data import build_split
+from .generative.grid_ranker import run_grid_recall_transformer_ranker
 from .generative.pipeline import run_generative
 from .report import build_report
 from .utils import log
@@ -37,6 +38,9 @@ def main() -> None:
     if "generative" in config.routes:
         gen_metrics, _ = run_generative(config, split)
         metric_frames.append(gen_metrics)
+    if "grid" in config.routes:
+        grid_metrics, _ = run_grid_recall_transformer_ranker(config, split)
+        metric_frames.append(grid_metrics)
     metrics = pd.concat(metric_frames, ignore_index=True) if metric_frames else pd.DataFrame()
     build_report(config, metrics)
     log("analysis run finished")
@@ -44,4 +48,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
