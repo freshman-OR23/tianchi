@@ -11,6 +11,7 @@ from ..config import AnalysisConfig
 from ..data import SplitData, load_article_embeddings
 from ..metrics import evaluate_topk, metrics_row
 from ..utils import ensure_dir, log, save_csv, save_json
+from .grid_ranker import run_grid_recall_transformer_ranker
 from .model import GenerativeTransformer, TigerEncoderDecoder
 from .ranker import run_recall_aware_ranker
 from .semantic_id import fit_semantic_ids
@@ -539,8 +540,9 @@ def run_generative(config: AnalysisConfig, split: SplitData) -> tuple[pd.DataFra
     merged_path = config.output_dir / "best" / "merged_candidates.csv"
     if merged_path.exists():
         rank_metrics, rank_preds = run_recall_aware_ranker(config, split)
-        metrics = pd.concat([metrics, rank_metrics], ignore_index=True)
+        grid_metrics, grid_preds = run_grid_recall_transformer_ranker(config, split)
+        metrics = pd.concat([metrics, rank_metrics, grid_metrics], ignore_index=True)
         save_csv(metrics, out_dir / "generative_all_metrics.csv")
-        return metrics, rank_preds
+        return metrics, grid_preds
     log("recall-aware ranker skipped: best merged_candidates.csv not found")
     return metrics, preds

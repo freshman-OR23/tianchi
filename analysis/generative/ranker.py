@@ -324,6 +324,8 @@ def run_recall_aware_ranker(config: AnalysisConfig, split: SplitData) -> tuple[p
 
     log("recall-aware ranker: loading merged candidates")
     candidates = pd.read_csv(merged_path)
+    eval_users = set(split.valid_label["user_id"].astype(int).tolist())
+    candidates = candidates[candidates["user_id"].isin(eval_users)].copy()
     users = split.valid_label["user_id"].drop_duplicates().sample(frac=1.0, random_state=config.random_state).tolist()
     split_idx = int(len(users) * (1.0 - config.mode_config.rank_valid_ratio))
     train_users = set(int(x) for x in users[:split_idx])
