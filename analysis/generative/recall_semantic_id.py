@@ -229,7 +229,7 @@ def fit_recall_aware_semantic_ids(
     article_vectors: np.ndarray,
     index_to_article_id: np.ndarray,
     candidates: pd.DataFrame,
-    recall_weight: float = 0.7,
+    recall_weight: float = 1.5,
 ) -> tuple[dict[int, tuple[int, ...]], dict[tuple[int, ...], list[int]], dict[str, float | int | bool | list[int]]]:
     """GRID 风格的召回增强 SID：内容 embedding + 召回画像 -> Residual KMeans -> de-dup token。"""
 

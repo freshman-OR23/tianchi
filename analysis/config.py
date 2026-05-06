@@ -58,11 +58,11 @@ class DeepConfig:
 @dataclass(frozen=True)
 class GenerativeConfig:
     # 参考 GRID/TIGER：前三层使用 Residual KMeans 学语义层级，最后一层动态追加 de-dup id。
-    semantic_codebook_sizes: tuple[int, ...] = (128, 128, 128)
-    max_seq_items: int = 12
+    semantic_codebook_sizes: tuple[int, ...] = (32, 32, 32, 32)
+    max_seq_items: int = 16
     d_model: int = 128
-    n_heads: int = 4
-    n_layers: int = 2
+    n_heads: int = 8
+    n_layers: int = 3
     batch_size: int = 512
     learning_rate: float = 8e-4
     beam_size: int = 50

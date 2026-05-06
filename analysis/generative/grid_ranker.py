@@ -9,7 +9,7 @@ from torch.utils.data import DataLoader, Dataset
 from ..config import AnalysisConfig
 from ..data import SplitData, load_article_embeddings
 from ..metrics import evaluate_topk, metrics_row
-from ..utils import ensure_dir, log, save_csv, save_json
+from ..utils import ensure_dir, load_pickle, log, save_csv, save_json, save_pickle
 from .model import GridCandidateTransformerRanker
 from .ranker import META_FEATURE_COLS, RECALL_FEATURE_COLS, _build_context_maps, _meta_frame, _sample_rank_training_df
 from .recall_semantic_id import fit_recall_aware_semantic_ids
@@ -157,7 +157,8 @@ def _predict_grid_in_chunks(
     code_len: int,
     max_hist_tokens: int,
     device: torch.device,
-    chunk_size: int = 250000,
+    chunk_size: int = 120000,
+    predict_batch_size: int = 1024,
 ) -> pd.DataFrame:
     rows = []
     model.eval()
@@ -181,8 +182,8 @@ def _predict_grid_in_chunks(
         hist_tokens, hist_times, user_ids, recall_feats, meta_feats, sid_codes = arrays
         preds = []
         with torch.no_grad():
-            for batch_start in range(0, len(sub), 4096):
-                sl = slice(batch_start, batch_start + 4096)
+            for batch_start in range(0, len(sub), predict_batch_size):
+                sl = slice(batch_start, batch_start + predict_batch_size)
                 pred = torch.sigmoid(
                     model(
                         torch.tensor(hist_tokens[sl], dtype=torch.long, device=device),
@@ -203,6 +204,7 @@ def _predict_grid_in_chunks(
 
 def run_grid_recall_transformer_ranker(config: AnalysisConfig, split: SplitData) -> tuple[pd.DataFrame, pd.DataFrame]:
     out_dir = ensure_dir(config.output_dir / "generative")
+    recall_weight = 1.5
     merged_path = config.output_dir / "best" / "merged_candidates.csv"
     if not merged_path.exists():
         raise FileNotFoundError(f"Need best merged candidates first: {merged_path}")
@@ -221,7 +223,28 @@ def run_grid_recall_transformer_ranker(config: AnalysisConfig, split: SplitData)
         needed.update(int(x) for x in row.history_items[-config.generative.max_seq_items :])
     log(f"grid transformer ranker: loading embeddings for {len(needed):,} articles")
     article_vectors, _, index_to_article_id = load_article_embeddings(config.root_dir, needed)
-    article_to_code, _, diagnostics = fit_recall_aware_semantic_ids(config, article_vectors, index_to_article_id, candidates)
+    sid_cache_path = out_dir / "grid_sid_cache.pkl"
+    cache_key = {
+        "mode": config.mode,
+        "semantic_codebook_sizes": list(config.generative.semantic_codebook_sizes),
+        "max_seq_items": int(config.generative.max_seq_items),
+        "article_count": int(len(index_to_article_id) - 1),
+        "candidate_rows": int(len(candidates)),
+        "recall_weight": float(recall_weight),
+        "sid_builder": "rqvae_with_kmeans_initialization",
+    }
+    if sid_cache_path.exists():
+        cache = load_pickle(sid_cache_path)
+        if cache.get("cache_key") == cache_key:
+            log(f"grid transformer ranker: loading SID cache {sid_cache_path}")
+            article_to_code = cache["article_to_code"]
+            diagnostics = cache["diagnostics"]
+        else:
+            article_to_code, _, diagnostics = fit_recall_aware_semantic_ids(config, article_vectors, index_to_article_id, candidates, recall_weight=recall_weight)
+            save_pickle({"cache_key": cache_key, "article_to_code": article_to_code, "diagnostics": diagnostics}, sid_cache_path)
+    else:
+        article_to_code, _, diagnostics = fit_recall_aware_semantic_ids(config, article_vectors, index_to_article_id, candidates, recall_weight=recall_weight)
+        save_pickle({"cache_key": cache_key, "article_to_code": article_to_code, "diagnostics": diagnostics}, sid_cache_path)
     max_dedup = int(diagnostics.get("max_collision_size", 1) or 1)
     sid_sizes = list(config.generative.semantic_codebook_sizes) + [max_dedup]
     code_len = len(sid_sizes)
@@ -277,7 +300,7 @@ def run_grid_recall_transformer_ranker(config: AnalysisConfig, split: SplitData)
         PAD,
     ).to(device)
     dataset = GridCandidateDataset(hist_tokens, hist_times, user_ids, recall_feats, meta_feats, sid_codes, labels)
-    loader = DataLoader(dataset, batch_size=4096, shuffle=True)
+    loader = DataLoader(dataset, batch_size=config.generative.batch_size, shuffle=True)
     pos = max(1.0, float(labels.sum()))
     neg = max(1.0, float(len(labels) - labels.sum()))
     loss_fn = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(neg / pos, dtype=torch.float32, device=device))
